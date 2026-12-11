@@ -5,10 +5,12 @@ declare(strict_types=1);
 namespace Capell\Marketplace\Filament\Pages;
 
 use BackedEnum;
-use BezhanSalleh\FilamentShield\Traits\HasPageShield;
 use Capell\Admin\Actions\Extensions\PrepareInstalledExtensionReloadAction;
+use Capell\Admin\Filament\Concerns\HasCapellPageShield;
 use Capell\Admin\Filament\Pages\ExtensionsPage;
+use Capell\Admin\Support\Permissions\CapellAbility;
 use Capell\Core\Actions\InstallPackageAction;
+use Capell\Core\Actions\Permissions\SyncAdminPermissionsAfterExtensionInstallAction;
 use Capell\Core\Data\Marketplace\ExtensionLicenceDecisionData;
 use Capell\Core\Data\PackageData;
 use Capell\Core\Enums\ExtensionLicenceStatus;
@@ -58,7 +60,7 @@ use Throwable;
 
 final class MarketplaceExtensionDetailPage extends Page
 {
-    use HasPageShield;
+    use HasCapellPageShield;
 
     public string $extensionSlug = '';
 
@@ -101,7 +103,7 @@ final class MarketplaceExtensionDetailPage extends Page
             return true;
         }
 
-        return auth()->user()?->can(MarketplacePermission::ViewMarketplacePage->value) ?? false;
+        return CapellAbility::allows(MarketplacePermission::ViewMarketplacePage->value);
     }
 
     /**
@@ -650,6 +652,7 @@ final class MarketplaceExtensionDetailPage extends Page
 
         try {
             InstallPackageAction::run($package);
+            $permissionsSynced = SyncAdminPermissionsAfterExtensionInstallAction::run();
             PrepareInstalledExtensionReloadAction::run();
         } catch (Throwable $throwable) {
             report($throwable);
@@ -667,6 +670,15 @@ final class MarketplaceExtensionDetailPage extends Page
             ->success()
             ->title((string) __('capell-marketplace::marketplace.detail.finish_install_done', ['name' => $name]))
             ->send();
+
+        if (! $permissionsSynced) {
+            Notification::make('marketplace-finish-install-permissions-failed')
+                ->title(__('capell-admin::message.extension_permissions_sync_failed', ['extension' => $name]))
+                ->body(__('capell-admin::message.extension_permissions_sync_failed_body', ['command' => SyncAdminPermissionsAfterExtensionInstallAction::RECOVERY_COMMAND]))
+                ->warning()
+                ->persistent()
+                ->send();
+        }
 
         $this->redirect(self::getUrl(['slug' => $this->extensionSlug]), navigate: false);
     }

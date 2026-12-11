@@ -5,9 +5,10 @@ declare(strict_types=1);
 namespace Capell\Marketplace\Filament\Pages;
 
 use BackedEnum;
-use BezhanSalleh\FilamentShield\Traits\HasPageShield;
 use Capell\Admin\Enums\NavigationGroupEnum;
+use Capell\Admin\Filament\Concerns\HasCapellPageShield;
 use Capell\Admin\Filament\Pages\ExtensionsPage;
+use Capell\Admin\Support\Permissions\CapellAbility;
 use Capell\Marketplace\Actions\UpdateMarketplaceSettingsAction;
 use Capell\Marketplace\Enums\MarketplacePermission;
 use Capell\Marketplace\Filament\Actions\ConnectMarketplaceAccountAction;
@@ -30,7 +31,7 @@ use Override;
 
 final class MarketplacePage extends Page implements HasActions
 {
-    use HasPageShield;
+    use HasCapellPageShield;
     use InteractsWithActions;
 
     protected static string|BackedEnum|null $navigationIcon = Heroicon::OutlinedShoppingBag;
@@ -50,7 +51,7 @@ final class MarketplacePage extends Page implements HasActions
             return true;
         }
 
-        return auth()->user()?->can(MarketplacePermission::ViewMarketplacePage->value) ?? false;
+        return CapellAbility::allows(MarketplacePermission::ViewMarketplacePage->value);
     }
 
     #[Override]
@@ -82,6 +83,14 @@ final class MarketplacePage extends Page implements HasActions
         return resolve(MarketplaceConnectionFormModel::class);
     }
 
+    /**
+     * Mounted from the status banner's Set up account button, so the page header does not show a second one.
+     */
+    public function connectMarketplaceAccountAction(): Action
+    {
+        return ConnectMarketplaceAccountAction::make($this->marketplaceConnection());
+    }
+
     public function mount(): void
     {
         resolve(MarketplaceCatalogueRecordProvider::class)->queueDefaultWarm(includeLocalExtensionState: ExtensionsPage::canAccess());
@@ -97,9 +106,8 @@ final class MarketplacePage extends Page implements HasActions
     }
 
     /**
-     * One primary action (connect, when there is no account yet); everything
-     * else is a secondary destination or an occasional task, so it sits in a
-     * single menu rather than competing for attention.
+     * Setting up an account is offered by the status banner, not here, so the
+     * header holds only one menu of secondary destinations and occasional tasks.
      *
      * @return array<int, Action|ActionGroup>
      */
@@ -109,7 +117,6 @@ final class MarketplacePage extends Page implements HasActions
         $connection = $this->marketplaceConnection();
 
         return [
-            ConnectMarketplaceAccountAction::make($connection),
             ActionGroup::make([
                 Action::make('ownerContactSettings')
                     ->label(__('capell-marketplace::settings.title'))

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use Capell\Core\Actions\BuildPackageCacheAction;
 use Capell\Core\Actions\Extensions\VerifyInstalledExtensionAction;
+use Capell\Core\Actions\Permissions\SyncAdminPermissionsAfterExtensionInstallAction;
 use Capell\Core\Data\Extensions\ExtensionVerificationIssueData;
 use Capell\Core\Data\Extensions\ExtensionVerificationReportData;
 use Capell\Core\Data\Extensions\ReleaseDigestMapData;
@@ -18,6 +19,8 @@ use Capell\Core\Tests\Support\Fixtures\Autoload\LifecycleRecorderAction;
 use Capell\Marketplace\Actions\CancelMarketplaceInstallAttemptAction;
 use Capell\Marketplace\Actions\FindStuckMarketplaceInstallOperationsAction;
 use Capell\Marketplace\Actions\NotifyMarketplaceInstallCompletedAction;
+use Capell\Marketplace\Actions\NotifyMarketplaceUninstallCompletedAction;
+use Capell\Marketplace\Actions\NotifyMarketplaceUpdateCompletedAction;
 use Capell\Marketplace\Actions\PropagateMarketplaceRuntimeStateAction;
 use Capell\Marketplace\Actions\QueryMarketplaceInstallProgressAction;
 use Capell\Marketplace\Actions\RecordThemeInstallIntentAction;
@@ -46,13 +49,16 @@ use Capell\Marketplace\Tests\Support\ThrowingMarketplaceLifecycleAction;
 use Capell\Tests\Support\Concerns\CreatesAdminUser;
 use Carbon\CarbonImmutable;
 use Filament\Notifications\BroadcastNotification;
+use Filament\Notifications\DatabaseNotification;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Filesystem\Filesystem;
 use Illuminate\Foundation\PackageManifest;
 use Illuminate\Queue\MaxAttemptsExceededException;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Facades\Notification;
+use Illuminate\Support\Facades\Schema;
 use Symfony\Component\Process\Process;
 
 require_once dirname(__DIR__, 5) . '/tests/Support/InstallFilesystemLock.php';
@@ -76,6 +82,9 @@ beforeEach(function (): void {
         ),
     );
     preserveTestbenchPackageManifestFilesDuringPackageRemoval();
+
+    // The admin permission sync runs in a fresh process; these tests record that it was asked for.
+    SyncAdminPermissionsAfterExtensionInstallAction::shouldRun()->byDefault()->andReturnTrue();
 
     // Worker tests reload Composer; retain the web readers from this checkout.
     class_exists(QueryMarketplaceInstallProgressAction::class);
@@ -320,6 +329,32 @@ it('broadcasts a replacement notification when an install completes', function (
             && ($notification->data['actions'][0]['label'] ?? null) === (string) __('capell-marketplace::marketplace.install.installed_action'),
     );
 });
+
+it('keeps a finished install, update or uninstall in the notification list, because it runs in a queued job', function (string $action): void {
+    // A queued job has no page to show a toast on, and without a broadcaster the
+    // broadcast reaches nobody: the notification list is the only way to tell the person.
+    if (! Schema::hasTable('notifications')) {
+        Schema::create('notifications', function (Blueprint $table): void {
+            $table->uuid('id')->primary();
+            $table->string('type');
+            $table->morphs('notifiable');
+            $table->text('data');
+            $table->timestamp('read_at')->nullable();
+            $table->timestamps();
+        });
+    }
+
+    Notification::fake();
+    $admin = test()->createUserWithRole('super_admin');
+
+    $action::run(marketplaceOperationAttempt(['user_id' => (string) $admin->getKey()]));
+
+    Notification::assertSentTo($admin, DatabaseNotification::class);
+})->with([
+    'install' => [NotifyMarketplaceInstallCompletedAction::class],
+    'update' => [NotifyMarketplaceUpdateCompletedAction::class],
+    'uninstall' => [NotifyMarketplaceUninstallCompletedAction::class],
+]);
 
 it('runs marketplace package lifecycle actions without requiring legacy command registration', function (): void {
     Notification::fake();
@@ -803,7 +838,8 @@ it('keeps a succeeded install succeeded when the runtime propagation throws', fu
         ->and($attempt->events()->where('message', __('capell-marketplace::marketplace.operations.timeline_runtime_propagation_failed'))->exists())->toBeTrue()
         // The operator is still told the install finished, which is the whole
         // point of not letting a post-success side effect fail the attempt.
-        ->and($attempt->events()->where('message', __('capell-marketplace::marketplace.operations.timeline_notification_sent'))->exists())->toBeTrue();
+        ->and($attempt->events()->where('message', __('capell-marketplace::marketplace.operations.timeline_notification_sent'))->exists())->toBeTrue()
+        ->and($attempt->events()->where('message', __('capell-marketplace::marketplace.operations.timeline_permissions_synced'))->exists())->toBeTrue();
 
     $progress = QueryMarketplaceInstallProgressAction::run(
         MarketplaceInstallProgressQueryData::forAttemptIds([(int) $attempt->getKey()]),
@@ -1816,4 +1852,60 @@ it('quarantines every package whose installed state changed when the lock cannot
         ->and($attempt->context['rollback']['rolled_back'] ?? null)->toBeFalse()
         ->and($rollbacks->expectedHashes)->toBe([['vendor/added-dependency' => null, $name => null]])
         ->and(ExtensionQuarantine::query()->orderBy('composer_name')->pluck('composer_name')->all())->toBe(['vendor/added-dependency', $name]);
+});
+
+it('keeps a succeeded install succeeded and tells the operator when its admin permissions could not be created', function (): void {
+    // Bug caught: a failed permission sync after a good install either rolled the install back or went unreported,
+    // leaving the extension's screens refused with nothing telling the operator how to recover.
+    Notification::fake();
+    LifecycleRecorderAction::reset();
+    SyncAdminPermissionsAfterExtensionInstallAction::shouldRun()->once()->andReturnFalse();
+    $admin = test()->createUserWithRole('super_admin');
+    $packagePath = sys_get_temp_dir() . '/capell-marketplace-permissions-package-' . uniqid();
+
+    File::ensureDirectoryExists($packagePath);
+    File::put($packagePath . '/composer.json', json_encode([
+        'name' => 'capell-app/marketplace-permissions-package',
+        'autoload' => ['psr-4' => []],
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
+
+    CapellCore::registerManifestPackage(CapellManifestData::fromArray(capellManifestV3Array(
+        name: 'capell-app/marketplace-permissions-package',
+        surfaces: ['shared'],
+        overrides: [
+            'kind' => 'plugin',
+            'displayName' => 'Marketplace Permissions Package',
+            'actions' => [
+                'install' => LifecycleRecorderAction::class,
+            ],
+        ],
+    ), $packagePath));
+
+    $attempt = marketplaceOperationAttempt([
+        'composer_name' => 'capell-app/marketplace-permissions-package',
+        'extension_slug' => 'marketplace-permissions-package',
+        'extension_name' => 'Marketplace Permissions Package',
+        'user_id' => (string) $admin->getKey(),
+    ]);
+
+    app()->instance(MarketplaceComposerRunner::class, new class implements MarketplaceComposerRunner
+    {
+        public function require(string $composerName, string $versionConstraint, int $timeoutSeconds): MarketplaceComposerResultData
+        {
+            throw new RuntimeException('Composer should not run for a downloaded package.');
+        }
+    });
+
+    try {
+        new RunMarketplaceInstallAttemptJob((int) $attempt->getKey())->handle(resolve(MarketplaceComposerRunner::class));
+    } finally {
+        File::deleteDirectory($packagePath);
+    }
+
+    $attempt->refresh();
+
+    expect($attempt->status)->toBe(MarketplaceInstallIntentStatus::Succeeded)
+        ->and($attempt->failure_reason)->toBeNull()
+        ->and($attempt->events()->where('message', __('capell-marketplace::marketplace.operations.timeline_permissions_sync_failed'))->exists())->toBeTrue()
+        ->and($attempt->events()->where('message', __('capell-marketplace::marketplace.operations.timeline_notification_sent'))->exists())->toBeTrue();
 });
