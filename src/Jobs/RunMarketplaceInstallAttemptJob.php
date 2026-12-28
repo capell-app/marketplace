@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace Capell\Marketplace\Jobs;
 
-use Capell\Core\Actions\InstallPackageAction;
+use Capell\Core\Actions\Extensions\InstallAndSetUpExtensionAction;
 use Capell\Core\Actions\Permissions\SyncAdminPermissionsAfterExtensionInstallAction;
+use Capell\Core\Data\Permissions\AddedExtensionsData;
+use Capell\Core\Data\Permissions\ExtensionPermissionSyncData;
 use Capell\Core\Facades\CapellCore;
 use Capell\Core\Models\Theme;
 use Capell\Marketplace\Actions\ApplyRequestedThemeActivationAction;
@@ -21,6 +23,12 @@ use Throwable;
 final class RunMarketplaceInstallAttemptJob extends AbstractMarketplaceOperationJob
 {
     private bool $activationOnly = false;
+
+    /** Set just before the install; null when this run only finished a licence activation. */
+    private ?AddedExtensionsData $added = null;
+
+    /** What the owner has to do when the extension is installed but its setup did not finish. */
+    private ?string $unfinishedSetup = null;
 
     /**
      * Queue, lock, snapshot, budget and rollback all live in the base class.
@@ -100,7 +108,8 @@ final class RunMarketplaceInstallAttemptJob extends AbstractMarketplaceOperation
         $package = CapellCore::getPackage($attempt->composer_name);
 
         $this->recordEvent($attempt, MarketplaceInstallAttemptEventLevel::Info, 'timeline_lifecycle_started', MarketplaceInstallFailureStage::Lifecycle);
-        InstallPackageAction::run($package, [], null, false);
+        $this->added = AddedExtensionsData::before([$package]);
+        $this->unfinishedSetup = InstallAndSetUpExtensionAction::run($package, allowLegacyCommand: false);
         $this->recordEvent($attempt, MarketplaceInstallAttemptEventLevel::Success, 'timeline_lifecycle_completed', MarketplaceInstallFailureStage::Lifecycle);
         PersistMarketplaceActivationAction::run($attempt);
     }
@@ -137,25 +146,35 @@ final class RunMarketplaceInstallAttemptJob extends AbstractMarketplaceOperation
             ]);
         }
 
+        $added = $this->added ?? new AddedExtensionsData;
+
         try {
-            $permissionsSynced = SyncAdminPermissionsAfterExtensionInstallAction::run();
+            $sync = SyncAdminPermissionsAfterExtensionInstallAction::run($added);
         } catch (Throwable $throwable) {
             report($throwable);
-            $permissionsSynced = false;
+            $sync = new ExtensionPermissionSyncData(synced: false);
         }
 
-        if ($permissionsSynced) {
+        if ($sync->synced) {
             $this->recordEvent($attempt, MarketplaceInstallAttemptEventLevel::Success, 'timeline_permissions_synced', MarketplaceInstallFailureStage::Notification);
         } else {
             $this->recordEvent($attempt, MarketplaceInstallAttemptEventLevel::Warning, 'timeline_permissions_sync_failed', MarketplaceInstallFailureStage::Notification, [
-                'command' => SyncAdminPermissionsAfterExtensionInstallAction::RECOVERY_COMMAND,
+                'command' => SyncAdminPermissionsAfterExtensionInstallAction::recoveryCommand($added),
             ]);
         }
 
+        $this->putExtensionFilesInPlace($attempt);
+
         $runtimeNotice = $this->propagateRuntimeState($attempt);
 
+        if ($this->unfinishedSetup !== null) {
+            $this->recordEvent($attempt, MarketplaceInstallAttemptEventLevel::Warning, 'timeline_setup_unfinished', MarketplaceInstallFailureStage::Notification, [
+                'reason' => $this->unfinishedSetup,
+            ]);
+        }
+
         try {
-            NotifyMarketplaceInstallCompletedAction::run($attempt->refresh(), $runtimeNotice);
+            NotifyMarketplaceInstallCompletedAction::run($attempt->refresh(), $runtimeNotice, $sync->access, $this->unfinishedSetup);
             $this->recordEvent($attempt, MarketplaceInstallAttemptEventLevel::Success, 'timeline_notification_sent', MarketplaceInstallFailureStage::Notification);
         } catch (Throwable $throwable) {
             report($throwable);

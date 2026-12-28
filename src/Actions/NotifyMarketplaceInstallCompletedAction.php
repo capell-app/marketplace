@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Capell\Marketplace\Actions;
 
+use Capell\Admin\Actions\Extensions\DescribeExtensionAccessAction;
 use Capell\Admin\Filament\Pages\ExtensionsPage;
 use Capell\Core\Facades\CapellCore;
 use Capell\Core\Support\Manifest\CapellManifestData;
@@ -33,8 +34,10 @@ final class NotifyMarketplaceInstallCompletedAction
      *                                      operator's behalf. Carried in the body rather than left to the
      *                                      timeline, because an install they believe is live everywhere is
      *                                      exactly the belief this corrects.
+     * @param  array<string, list<string>>  $access  package name => default roles that gained a permission of it
+     * @param  string|null  $unfinishedSetup  what to do when the extension is installed but not ready to use yet
      */
-    public function handle(MarketplaceInstallAttempt $attempt, ?string $runtimeNotice = null): void
+    public function handle(MarketplaceInstallAttempt $attempt, ?string $runtimeNotice = null, array $access = [], ?string $unfinishedSetup = null): void
     {
         $user = ResolveMarketplaceInstallAttemptUserAction::run($attempt);
 
@@ -42,9 +45,15 @@ final class NotifyMarketplaceInstallCompletedAction
             return;
         }
 
-        $body = (string) __('capell-marketplace::marketplace.install.installed_body', [
+        $body = $unfinishedSetup ?? (string) __('capell-marketplace::marketplace.install.installed_body', [
             'name' => e($attempt->extension_name),
         ]);
+
+        $accessGained = DescribeExtensionAccessAction::run($access);
+
+        if ($accessGained !== null) {
+            $body .= ' ' . e($accessGained);
+        }
 
         if (is_string($runtimeNotice) && $runtimeNotice !== '') {
             $body .= ' ' . $runtimeNotice;
@@ -55,6 +64,10 @@ final class NotifyMarketplaceInstallCompletedAction
             ->body($body)
             ->success()
             ->persistent();
+
+        if ($unfinishedSetup !== null) {
+            $notification->warning()->title((string) __('capell-admin::message.extension_install_failed', ['extension' => $attempt->extension_name]));
+        }
 
         $action = $this->activationAction($attempt);
 

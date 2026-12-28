@@ -3,11 +3,14 @@
 declare(strict_types=1);
 
 use Capell\Core\Actions\BuildPackageCacheAction;
+use Capell\Core\Actions\Extensions\PutExtensionFilesInPlaceAction;
 use Capell\Core\Actions\Extensions\VerifyInstalledExtensionAction;
 use Capell\Core\Actions\Permissions\SyncAdminPermissionsAfterExtensionInstallAction;
 use Capell\Core\Data\Extensions\ExtensionVerificationIssueData;
 use Capell\Core\Data\Extensions\ExtensionVerificationReportData;
 use Capell\Core\Data\Extensions\ReleaseDigestMapData;
+use Capell\Core\Data\Permissions\AddedExtensionsData;
+use Capell\Core\Data\Permissions\ExtensionPermissionSyncData;
 use Capell\Core\Facades\CapellCore;
 use Capell\Core\Models\ExtensionQuarantine;
 use Capell\Core\Models\Site;
@@ -84,7 +87,8 @@ beforeEach(function (): void {
     preserveTestbenchPackageManifestFilesDuringPackageRemoval();
 
     // The admin permission sync runs in a fresh process; these tests record that it was asked for.
-    SyncAdminPermissionsAfterExtensionInstallAction::shouldRun()->byDefault()->andReturnTrue();
+    SyncAdminPermissionsAfterExtensionInstallAction::shouldRun()->byDefault()->andReturn(new ExtensionPermissionSyncData(synced: true));
+    PutExtensionFilesInPlaceAction::shouldRun()->byDefault()->andReturn(true);
 
     // Worker tests reload Composer; retain the web readers from this checkout.
     class_exists(QueryMarketplaceInstallProgressAction::class);
@@ -425,6 +429,75 @@ it('runs marketplace package lifecycle actions without requiring legacy command 
         ]);
 
     Notification::assertSentTo($admin, BroadcastNotification::class);
+});
+
+it('tells the owner when an installed extension still has to be set up', function (): void {
+    Notification::fake();
+    LifecycleRecorderAction::reset();
+    $admin = test()->createUserWithRole('super_admin');
+    $packagePath = sys_get_temp_dir() . '/capell-marketplace-job-setup-package-' . uniqid();
+
+    File::ensureDirectoryExists($packagePath);
+    File::put($packagePath . '/composer.json', json_encode([
+        'name' => 'capell-app/marketplace-job-setup-package',
+        'autoload' => ['psr-4' => []],
+    ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
+    $manifest = CapellManifestData::fromArray(capellManifestV3Array(
+        name: 'capell-app/marketplace-job-setup-package',
+        surfaces: ['shared'],
+        overrides: [
+            'kind' => 'plugin',
+            'displayName' => 'Marketplace Job Setup Package',
+            'commands' => [
+                'setup' => 'capell:missing-marketplace-setup',
+            ],
+            'actions' => [
+                'install' => LifecycleRecorderAction::class,
+            ],
+        ],
+    ), $packagePath);
+    File::put($packagePath . '/capell.json', json_encode($manifest->toArray(), JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
+
+    $attempt = marketplaceOperationAttempt([
+        'composer_name' => 'capell-app/marketplace-job-setup-package',
+        'extension_slug' => 'marketplace-job-setup-package',
+        'extension_name' => 'Marketplace Job Setup Package',
+        'user_id' => (string) $admin->getKey(),
+    ]);
+
+    app()->instance(MarketplaceComposerRunner::class, new readonly class($manifest) implements MarketplaceComposerRunner
+    {
+        public function __construct(private CapellManifestData $manifest) {}
+
+        public function require(string $composerName, string $versionConstraint, int $timeoutSeconds): MarketplaceComposerResultData
+        {
+            CapellCore::registerManifestPackage($this->manifest);
+
+            return new MarketplaceComposerResultData(
+                exitCode: 0,
+                output: 'Package installed.',
+                errorOutput: '',
+            );
+        }
+    });
+
+    try {
+        new RunMarketplaceInstallAttemptJob((int) $attempt->getKey())->handle(resolve(MarketplaceComposerRunner::class));
+    } finally {
+        File::deleteDirectory($packagePath);
+    }
+
+    $attempt->refresh();
+
+    expect($attempt->status)->toBe(MarketplaceInstallIntentStatus::Succeeded)
+        ->and($attempt->events()->where('message', 'timeline_setup_unfinished')->count() + $attempt->events()->where('message', 'like', '%setup of capell-app/marketplace-job-setup-package did not finish%')->count())->toBe(1);
+
+    Notification::assertSentTo(
+        $admin,
+        BroadcastNotification::class,
+        fn (BroadcastNotification $notification): bool => $notification->data['status'] === 'warning'
+            && str_contains((string) $notification->data['body'], 'php artisan capell:extension-install capell-app/marketplace-job-setup-package'),
+    );
 });
 
 it('runs lifecycle without Composer when the package is already downloaded but not installed', function (): void {
@@ -1854,12 +1927,17 @@ it('quarantines every package whose installed state changed when the lock cannot
         ->and(ExtensionQuarantine::query()->orderBy('composer_name')->pluck('composer_name')->all())->toBe(['vendor/added-dependency', $name]);
 });
 
-it('keeps a succeeded install succeeded and tells the operator when its admin permissions could not be created', function (): void {
+it('keeps a succeeded install succeeded and tells the operator when its admin permissions or files could not be created', function (): void {
     // Bug caught: a failed permission sync after a good install either rolled the install back or went unreported,
     // leaving the extension's screens refused with nothing telling the operator how to recover.
     Notification::fake();
     LifecycleRecorderAction::reset();
-    SyncAdminPermissionsAfterExtensionInstallAction::shouldRun()->once()->andReturnFalse();
+    $this->freezeSecond();
+    $added = new AddedExtensionsData(['capell-app/marketplace-permissions-package' => now()->getTimestamp()]);
+    SyncAdminPermissionsAfterExtensionInstallAction::shouldRun()->once()
+        ->withArgs(static fn (AddedExtensionsData $given): bool => $given->startedAt === $added->startedAt)
+        ->andReturn(new ExtensionPermissionSyncData(synced: false));
+    PutExtensionFilesInPlaceAction::shouldRun()->once()->andReturn(false);
     $admin = test()->createUserWithRole('super_admin');
     $packagePath = sys_get_temp_dir() . '/capell-marketplace-permissions-package-' . uniqid();
 
@@ -1906,6 +1984,36 @@ it('keeps a succeeded install succeeded and tells the operator when its admin pe
 
     expect($attempt->status)->toBe(MarketplaceInstallIntentStatus::Succeeded)
         ->and($attempt->failure_reason)->toBeNull()
-        ->and($attempt->events()->where('message', __('capell-marketplace::marketplace.operations.timeline_permissions_sync_failed'))->exists())->toBeTrue()
+        ->and($attempt->events()->where('message', __('capell-marketplace::marketplace.operations.timeline_permissions_sync_failed', ['command' => 'php artisan capell:admin-sync-permissions --mode=extension ' . $added->toOptions()[0]]))->exists())->toBeTrue()
+        ->and($attempt->events()->where('message', __('capell-marketplace::marketplace.operations.timeline_extension_files_failed', ['command' => PutExtensionFilesInPlaceAction::COMMAND]))->exists())->toBeTrue()
         ->and($attempt->events()->where('message', __('capell-marketplace::marketplace.operations.timeline_notification_sent'))->exists())->toBeTrue();
+});
+
+it('names the package to update first when Composer will not move it', function (): void {
+    $attempt = marketplaceOperationAttempt();
+    // Word for word what Composer 2 answers.
+    $answer = <<<'TEXT'
+        Your requirements could not be resolved to an installable set of packages.
+
+          Problem 1
+            - Root composer.json requires capell-app/blog 1.0.70 -> satisfiable by capell-app/blog[1.0.70].
+            - capell-app/publishing-studio is locked to version 1.0.60 and an update of this package was not requested.
+            - capell-app/blog 1.0.70 conflicts with capell-app/publishing-studio <1.0.69.
+        TEXT;
+
+    app()->instance(MarketplaceComposerRunner::class, new readonly class($answer) implements MarketplaceComposerRunner
+    {
+        public function __construct(private string $answer) {}
+
+        public function require(string $composerName, string $versionConstraint, int $timeoutSeconds): MarketplaceComposerResultData
+        {
+            return new MarketplaceComposerResultData(exitCode: 2, output: '', errorOutput: $this->answer);
+        }
+    });
+
+    new RunMarketplaceInstallAttemptJob((int) $attempt->getKey())->handle(resolve(MarketplaceComposerRunner::class));
+
+    expect($attempt->refresh()->failure_reason)->toStartWith('Update capell-app/publishing-studio first')
+        ->toContain('This version of capell-app/blog does not work with capell-app/publishing-studio 1.0.60')
+        ->and($attempt->error_excerpt)->toContain('is locked to version 1.0.60');
 });

@@ -6,6 +6,7 @@ namespace Capell\Marketplace\Jobs;
 
 use Capell\Core\Actions\BuildPackageCacheAction;
 use Capell\Core\Actions\Extensions\LiftExtensionQuarantineAction;
+use Capell\Core\Actions\Extensions\PutExtensionFilesInPlaceAction;
 use Capell\Core\Actions\Extensions\QuarantineExtensionsAction;
 use Capell\Core\Actions\Extensions\VerifyInstalledExtensionAction;
 use Capell\Core\Data\Extensions\ExtensionQuarantineEvidenceData;
@@ -25,6 +26,7 @@ use Capell\Core\Support\Packages\TrustedCorePackages;
 use Capell\Marketplace\Actions\AssertMarketplaceUpdateConstraintAction;
 use Capell\Marketplace\Actions\CapturePreOperationPackageStateAction;
 use Capell\Marketplace\Actions\ClaimMarketplaceInstallAttemptAction;
+use Capell\Marketplace\Actions\DescribeComposerPackageInTheWayAction;
 use Capell\Marketplace\Actions\EvaluateMarketplaceEnvironmentReadinessAction;
 use Capell\Marketplace\Actions\FinalizeMarketplaceInstallAttemptAction;
 use Capell\Marketplace\Actions\FinalizeMarketplaceInstallOperationTelemetryAction;
@@ -60,6 +62,7 @@ use Capell\Marketplace\Models\MarketplaceInstallAttempt;
 use Capell\Marketplace\Support\MarketplaceOperationVocabulary;
 use Capell\Marketplace\Support\MarketplaceWorkerHeartbeat;
 use Carbon\CarbonInterface;
+use Filament\PanelRegistry;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldBeUnique;
 use Illuminate\Contracts\Queue\ShouldQueue;
@@ -625,7 +628,7 @@ abstract class AbstractMarketplaceOperationJob implements ShouldBeUnique, Should
         RecordMarketplaceInstallAttemptEventAction::run(
             attempt: $attempt,
             level: $level,
-            message: MarketplaceOperationVocabulary::translate($attempt->operation, $translationKey),
+            message: MarketplaceOperationVocabulary::translate($attempt->operation, $translationKey, array_filter($context, is_string(...))),
             stage: $stage,
             context: $context,
             outputExcerpt: $outputExcerpt,
@@ -700,6 +703,20 @@ abstract class AbstractMarketplaceOperationJob implements ShouldBeUnique, Should
         );
     }
 
+    /** Runs after the operation succeeded, so a failure is told on the timeline and never undoes it. */
+    protected function putExtensionFilesInPlace(MarketplaceInstallAttempt $attempt): void
+    {
+        if (PutExtensionFilesInPlaceAction::run()) {
+            $this->recordEvent($attempt, MarketplaceInstallAttemptEventLevel::Success, 'timeline_extension_files_placed', MarketplaceInstallFailureStage::Notification);
+
+            return;
+        }
+
+        $this->recordEvent($attempt, MarketplaceInstallAttemptEventLevel::Warning, 'timeline_extension_files_failed', MarketplaceInstallFailureStage::Notification, [
+            'command' => PutExtensionFilesInPlaceAction::COMMAND,
+        ]);
+    }
+
     protected function propagateRuntimeState(MarketplaceInstallAttempt $attempt): ?string
     {
         try {
@@ -764,6 +781,10 @@ abstract class AbstractMarketplaceOperationJob implements ShouldBeUnique, Should
 
     private function runWithLock(MarketplaceComposerRunner $composer): void
     {
+        // A worker makes the admin panels when something first asks for them. After Composer that would be from the new
+        // files, inside a process that still runs the old ones, so they are made now.
+        resolve(PanelRegistry::class)->all();
+
         $attempt = MarketplaceInstallAttempt::query()->find($this->installAttemptId);
 
         if (! $attempt instanceof MarketplaceInstallAttempt) {
@@ -1531,7 +1552,7 @@ abstract class AbstractMarketplaceOperationJob implements ShouldBeUnique, Should
             : MarketplaceInstallIntentStatus::Failed;
         $reason = $result->timedOut
             ? (string) __('capell-marketplace::marketplace.operations.composer_timed_out')
-            : (trim($result->errorOutput) ?: trim($result->output) ?: (string) __('capell-marketplace::marketplace.operations.composer_failed'));
+            : (DescribeComposerPackageInTheWayAction::run($result) ?? trim($result->errorOutput) ?: trim($result->output) ?: (string) __('capell-marketplace::marketplace.operations.composer_failed'));
         TransitionMarketplaceInstallAttemptAction::run(
             $attempt,
             new MarketplaceInstallAttemptTransitionData(
