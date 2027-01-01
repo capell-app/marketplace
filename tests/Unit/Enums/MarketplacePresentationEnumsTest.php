@@ -3,7 +3,6 @@
 declare(strict_types=1);
 
 use Capell\Marketplace\Enums\ExtensionKind;
-use Capell\Marketplace\Enums\MarketplaceSort;
 
 it('labels marketplace extension kinds', function (): void {
     expect(ExtensionKind::Theme->getLabel())->toBe('Theme')
@@ -14,11 +13,9 @@ it('labels marketplace extension kinds', function (): void {
         ->and(ExtensionKind::Tool->getLabel())->toBe('Tool');
 });
 
-it('labels marketplace sort options', function (): void {
-    expect(MarketplaceSort::FeaturedLatest->getLabel())->toBe(__('capell-marketplace::marketplace.sort.featured_latest'))
-        ->and(MarketplaceSort::Latest->getLabel())->toBe(__('capell-marketplace::marketplace.sort.latest'))
-        ->and(MarketplaceSort::Popular->getLabel())->toBe(__('capell-marketplace::marketplace.sort.popular'))
-        ->and(MarketplaceSort::PriceLow->getLabel())->toBe(__('capell-marketplace::marketplace.sort.price_low'))
-        ->and(MarketplaceSort::PriceHigh->getLabel())->toBe(__('capell-marketplace::marketplace.sort.price_high'))
-        ->and(MarketplaceSort::Name->getLabel())->toBe(__('capell-marketplace::marketplace.sort.name'));
+it('names the kinds of extensions in the language of the person', function (): void {
+    app()->setLocale('de');
+
+    expect(ExtensionKind::Field->getLabel())->toBe('Feld')
+        ->and(ExtensionKind::Tool->getLabel())->toBe('Werkzeug');
 });

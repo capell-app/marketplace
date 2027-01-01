@@ -5,9 +5,9 @@ declare(strict_types=1);
 namespace Capell\Marketplace\Providers;
 
 use Capell\Admin\Contracts\Dashboard\DashboardAlertContributor;
-use Capell\Admin\Filament\Pages\UpgradePage;
 use Capell\Admin\Support\AdminRuntimeActivator;
 use Capell\Admin\Support\Bridges\AdminBridgeRegistry;
+use Capell\Admin\Support\Upgrade\UpgradePageHook;
 use Capell\Core\Contracts\Marketplace\ExtensionEntitlements;
 use Capell\Core\Events\CapellDoctorPassed;
 use Capell\Core\Support\Packages\AbstractPackageServiceProvider;
@@ -82,6 +82,7 @@ class MarketplaceServiceProvider extends AbstractPackageServiceProvider
                 '2026_07_19_000002_add_runtime_tracking_to_marketplace_install_attempts',
                 '2026_08_05_000001_add_operation_to_marketplace_install_attempts',
                 '2026_11_26_000001_create_marketplace_client_connection_sessions_table',
+                '2026_12_30_000010_index_the_columns_marketplace_looks_up',
             ]);
     }
 
@@ -165,7 +166,7 @@ class MarketplaceServiceProvider extends AbstractPackageServiceProvider
     private function offerUpdateEverything(): void
     {
         FilamentView::registerRenderHook(
-            UpgradePage::UPDATE_EVERYTHING_HOOK,
+            UpgradePageHook::UPDATE_EVERYTHING,
             static fn (array $data): string => UpdateEverythingCard::canView()
                 && (($data['hasUpdates'] ?? false) === true || resolve(UpdateEverythingStore::class)->read() !== null)
                 ? Blade::render('@livewire($name, $properties)', [

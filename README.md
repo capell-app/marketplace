@@ -35,6 +35,8 @@ Marketplace does not own:
 
 ## Install
 
+Marketplace is part of `capell-app/capell` and is installed with it: `composer require capell-app/capell` → `php artisan capell:install`. To add it to a Capell application whose packages you chose by hand:
+
 ```bash
 composer require capell-app/marketplace
 ```
@@ -130,7 +132,7 @@ vendor/bin/pest tests/Feature/Http/MarketplaceAccountConnectionCallbackControlle
 | Core    | The same release as this package |
 | Admin   | The same release as this package |
 
-Each Capell 1.x minor receives security fixes for at least 24 months from its release date. The latest 1.x minor remains supported while 1.x is current and for at least 12 months after the next major release. Upgrade all installed Capell foundation packages together to the same supported release before requesting a fix. See the [Capell security policy](https://github.com/capell-app/capell/security/policy) for vulnerability reporting.
+Only the newest Capell version gets fixes, including security fixes. An older version gets none: update all Capell packages together to the newest one before you ask for a fix. See the [Capell security policy](https://github.com/capell-app/capell/security/policy) for vulnerability reporting.
 
 Support covers the dependency ranges above. When an upstream release reaches its own end of life earlier, upgrading that dependency may be required to receive a safe fix.
 

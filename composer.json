@@ -1,6 +1,6 @@
 {
     "name": "capell-app/marketplace",
-    "description": "Extension marketplace browsing and acquisition for Capell CMS.",
+    "description": "Extension marketplace browsing and acquisition for Capell CMS. Part of capell-app/capell and installed with it.",
     "type": "library",
     "keywords": [
         "capell",
@@ -17,8 +17,8 @@
     "license": "MIT",
     "authors": [
         {
-            "name": "Howdu",
-            "email": "capell.app26@gmail.com",
+            "name": "Capell",
+            "email": "appcapello@gmail.com",
             "role": "Developer"
         }
     ],
@@ -44,8 +44,8 @@
     },
     "require": {
         "php": "^8.4",
-        "capell-app/admin": "^1.0.100",
-        "capell-app/core": "^1.0.100",
+        "capell-app/admin": "^1.0.101",
+        "capell-app/core": "^1.0.101",
         "laravel/framework": "^13.0",
         "lorisleiva/laravel-actions": "^2.8",
         "spatie/laravel-data": "^4.5",

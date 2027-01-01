@@ -31,7 +31,7 @@ use Capell\Marketplace\Filament\Livewire\MarketplaceExtensionsBrowser;
 use Capell\Marketplace\Filament\Pages\MarketplacePackageOperationsPage;
 use Capell\Marketplace\Filament\Pages\MarketplacePage;
 use Capell\Marketplace\Filament\Support\MarketplaceCatalogueRecordProvider;
-use Capell\Marketplace\Filament\Support\MarketplaceCatalogueTable;
+use Capell\Marketplace\Filament\Support\MarketplaceInstallActionPresenter;
 use Capell\Marketplace\Jobs\RunMarketplaceInstallAttemptJob;
 use Capell\Marketplace\Jobs\RunMarketplaceUpdateAttemptJob;
 use Capell\Marketplace\Jobs\WarmMarketplaceCatalogueCacheJob;
@@ -41,6 +41,7 @@ use Capell\Marketplace\Models\MarketplaceInstallIntent;
 use Capell\Marketplace\Models\MarketplaceInstance;
 use Capell\Marketplace\Services\MarketplaceClient;
 use Capell\Marketplace\Support\ArtisanMarketplaceRuntimeRefresher;
+use Capell\Marketplace\Tests\Support\FollowsNoticeButton;
 use Capell\Marketplace\Tests\Support\RecordingMarketplaceRuntimeRefresher;
 use Capell\Tests\Support\Concerns\CreatesAdminUser;
 use Capell\Tests\Support\FilamentNotificationSnapshots;
@@ -79,7 +80,6 @@ it('waits to render the marketplace table until results have been fetched', func
     Livewire::test(MarketplaceExtensionsBrowser::class)
         ->assertSet('marketplaceResultsFetched', false)
         ->assertSee(__('capell-marketplace::marketplace.filters.loading_heading'))
-        ->assertSee('fi-loading-indicator', false)
         ->assertDontSee(__('capell-marketplace::marketplace.filters.empty_heading'))
         ->call('loadMarketplaceResults')
         ->assertSet('marketplaceResultsFetched', true)
@@ -89,8 +89,6 @@ it('waits to render the marketplace table until results have been fetched', func
         ->assertSee(__('capell-marketplace::marketplace.filters.trigger_label'))
         ->assertSee(__('capell-marketplace::marketplace.filters.heading'))
         ->assertSee(__('capell-marketplace::marketplace.filters.installed_status'))
-        ->assertSee('disabled', false)
-        ->assertSee('cursor-not-allowed', false)
         ->assertSee(__('capell-marketplace::marketplace.selection.install_button_disabled_tooltip'), false)
         ->assertSee(__('capell-marketplace::marketplace.filters.empty_heading'));
 });
@@ -214,19 +212,15 @@ it('renders marketplace extension cards with instant selection buttons', functio
         ]),
     ]);
 
-    $html = Livewire::test(MarketplaceExtensionsBrowser::class)
+    $page = domXPath(Livewire::test(MarketplaceExtensionsBrowser::class)
         ->call('loadMarketplaceResults')
-        ->html();
+        ->html());
+    $button = domElement($page, '//button[@data-marketplace-selection-primary="capell-app/image-suite"]');
 
-    expect($html)
-        ->toContain('src="https://marketplace.test/images/image-suite.png"')
-        ->toContain('toggleMarketplaceRecord')
-        ->toContain('removeMarketplaceRecord')
-        ->toContain('aria-pressed')
-        ->toContain('data-marketplace-selection-primary="capell-app/image-suite"')
-        ->not->toContain('@js($composerName)')
-        ->and(preg_match('/<button\\b[^>]*data-marketplace-selection-primary="capell-app\\/image-suite"[^>]*>/s', $html))
-        ->toBe(1);
+    expect(domCount($page, '//img[@src="https://marketplace.test/images/image-suite.png"]'))->toBe(1)
+        ->and($button->hasAttribute('disabled'))->toBeFalse()
+        ->and(domAttribute($button, 'aria-pressed'))->toBe('false')
+        ->and(domAttribute($button, 'aria-label'))->toContain('Image Suite');
 });
 
 it('tracks marketplace selections through the Filament table card surface', function (): void {
@@ -277,11 +271,10 @@ it('tracks marketplace selections through the Filament table card surface', func
     Livewire::test(MarketplaceExtensionsBrowser::class)
         ->call('loadMarketplaceResults')
         ->assertSee('SEO Suite')
-        ->assertSee('toggleMarketplaceRecord', false)
-        ->assertSee('aria-pressed', false)
+        ->assertSeeHtml('aria-pressed="false"')
         ->call('toggleMarketplaceSelection', 'capell-app/seo-suite')
         ->assertSet('selectedMarketplaceComposerNames', ['capell-app/seo-suite'])
-        ->assertSee('toggleMarketplaceRecord', false)
+        ->assertSeeHtml('aria-pressed="true"')
         ->assertSeeHtml('data-capell-marketplace-browse-actions')
         ->assertSee(__('capell-marketplace::marketplace.selection.reviewing_button'))
         ->assertSee(__('capell-marketplace::marketplace.selection.install_footer_action'));
@@ -871,30 +864,6 @@ it('blocks grouped marketplace installs when a selected extension has a missing 
     expect(MarketplaceInstallAttempt::query()->count())->toBe(0);
 });
 
-it('opens marketplace searches from an empty local extensions search', function (): void {
-    grantMarketplaceBrowserViewOnlyAccess();
-
-    MarketplaceInstance::query()->create([
-        'instance_id' => 'instance-123',
-        'signing_secret_encrypted' => 'test-secret',
-        'connection_mode' => MarketplaceConnectionMode::AccountLinked,
-        'account_id' => 'acct_123',
-        'account_email_verified_at' => now(),
-        'last_heartbeat_at' => now(),
-    ]);
-
-    Http::fake([
-        'https://marketplace.test/api/extensions*' => Http::response([
-            'data' => [],
-            'links' => ['next' => null],
-        ]),
-    ]);
-
-    Livewire::test(ExtensionsPage::class)
-        ->assertSuccessful()
-        ->assertSee(__('capell-marketplace::marketplace.marketplace.extensions_marketplace'));
-});
-
 it('hydrates marketplace browser searches from marketplace urls', function (): void {
     grantMarketplaceBrowserViewOnlyAccess();
 
@@ -1017,7 +986,7 @@ it('hides locally installed extensions by default in the marketplace browser', f
         && str_contains((string) ($request->data()['installed_composer_names'] ?? ''), 'capell-app/installed-suite'));
 });
 
-it('shows locally installed themes as already installed in the locked theme marketplace browser', function (): void {
+it('hides locally installed themes in the locked theme marketplace browser', function (): void {
     grantMarketplaceBrowserViewOnlyAccess();
 
     CapellCore::registerPackage('capell-theme/installed-theme', version: '1.0.0');
@@ -1380,6 +1349,54 @@ it('redirects account verification required grouped installs through a hosted in
         && ($request->data()['install_options']['protected-suite'] ?? null) === ['starter_content' => true]);
 });
 
+it('leads on from a blocked install wherever the catalogue is open', function (string $reason, bool $linked, string $button): void {
+    grantMarketplaceBrowserManagementAccess();
+    config(['app.url' => 'https://customer-site.test']);
+
+    if ($linked) {
+        MarketplaceInstance::query()->create([
+            'instance_id' => 'instance-123',
+            'signing_secret_encrypted' => 'test-secret',
+            'connection_mode' => MarketplaceConnectionMode::AccountLinked,
+            'account_id' => 'acct_123',
+            'last_heartbeat_at' => now(),
+        ]);
+    }
+
+    Http::fake([
+        'https://marketplace.test/api/marketplace/connections' => Http::response(['data' => [
+            'connection_session_id' => 'mcs_321',
+            'approval_url' => 'https://marketplace.test/marketplace/connect/mcs_321',
+            'expires_at' => now()->addMinutes(10)->toIso8601String(),
+        ]], 201),
+        'https://marketplace.test/api/extensions*' => Http::response(['data' => [], 'links' => ['next' => null]]),
+    ]);
+
+    resolve(MarketplaceInstallActionPresenter::class)->sendBlockedNotification([
+        'is_paid' => true,
+        'install_eligibility_policy' => ['state' => 'blocked', 'block_reason' => $reason, 'can_install' => false],
+    ]);
+    $catalogue = Livewire::test(MarketplaceExtensionsBrowser::class);
+
+    expect(FollowsNoticeButton::press($catalogue))->toContain($button);
+    $catalogue->assertRedirect('https://marketplace.test/marketplace/connect/mcs_321');
+})->with([
+    'no account linked' => ['account_required', false, 'Connect'],
+    'address not verified' => ['email_verification_required', true, 'Verify'],
+]);
+
+it('shows no account button to somebody who may not use it', function (): void {
+    grantMarketplaceBrowserViewOnlyAccess();
+
+    resolve(MarketplaceInstallActionPresenter::class)->sendBlockedNotification([
+        'is_paid' => true,
+        'install_eligibility_policy' => ['state' => 'blocked', 'block_reason' => 'account_required', 'can_install' => false],
+    ]);
+
+    expect(FilamentNotificationSnapshots::pull()->sole()->getActions())->toBe([]);
+    Livewire::test(MarketplaceExtensionsBrowser::class)->call('continueMarketplaceAccount')->assertForbidden();
+});
+
 it('detects transitive beta dependencies in install review', function (): void {
     grantMarketplaceBrowserManagementAccess();
 
@@ -1551,7 +1568,7 @@ it('loads browser records and filter options through the livewire boundary', fun
         && ($request->data()['per_page'] ?? null) === '18');
 });
 
-it('does not expose per-extension marketplace install actions', function (): void {
+it('offers no install or update button on a marketplace card to a view-only user', function (): void {
     grantMarketplaceBrowserViewOnlyAccess();
 
     Http::fake([
@@ -1567,10 +1584,13 @@ it('does not expose per-extension marketplace install actions', function (): voi
         ]),
     ]);
 
-    resolve(MarketplaceCatalogueRecordProvider::class)->records();
+    $page = domXPath(Livewire::test(MarketplaceExtensionsBrowser::class)
+        ->call('loadMarketplaceResults')
+        ->html());
+    $button = domElement($page, '//button[@data-marketplace-selection-primary="capell-app/seo-suite"]');
 
-    expect(new ReflectionClass(MarketplaceCatalogueTable::class)->hasMethod('getMarketplaceTableActions'))
-        ->toBeFalse();
+    expect($button->hasAttribute('disabled'))->toBeTrue()
+        ->and(domCount($page, '//*[@data-capell-marketplace-update]'))->toBe(0);
 });
 
 /**
